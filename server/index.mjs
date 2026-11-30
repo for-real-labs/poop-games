@@ -1,17 +1,48 @@
 import express from "express";
 import { createClient } from "@supabase/supabase-js";
-import { generateGame, allowedUser } from "./generator.mjs";
-const { SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ANTHROPIC_API_KEY } =
+import { generateGame, allowedUser, PAID_CREDIT_LIMIT, MIN_PAID_CREDITS } from "./generator.mjs";
+import { generateLegacyGame } from "./legacy-generator.mjs";
+import { createReviewStoreVerifier, purchaseDetails } from "./store.mjs";
+const { SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, OPENAI_API_KEY } =
   process.env;
-if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !ANTHROPIC_API_KEY)
+const legacyKey = process.env.KEEP_LEGACY_GENERATION === "true" ? process.env.ANTHROPIC_API_KEY : null;
+if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !OPENAI_API_KEY)
   throw new Error("Missing backend configuration");
 const db = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
+const store = process.env.APP_STORE_PURCHASES === "true"
+  ? createReviewStoreVerifier({
+    sandboxOnly: process.env.APP_STORE_SANDBOX === "true",
+    acceptReviewSandbox: process.env.APP_STORE_REVIEW_SANDBOX === "true",
+  })
+  : null;
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "64kb" }));
 app.get("/health", (_req, res) => res.json({ ok: true }));
+app.post("/apple/notifications", async (req, res) => {
+  if (!store) return res.sendStatus(404);
+  let details;
+  let isRefund;
+  let eventAt;
+  try {
+    const notification = await store.verifyAndDecodeNotification(req.body.signedPayload);
+    if (!["REFUND", "REFUND_REVERSED"].includes(notification.notificationType))
+      return res.sendStatus(204);
+    const transaction = await store.verifyAndDecodeTransaction(notification.data.signedTransactionInfo);
+    details = purchaseDetails(transaction);
+    isRefund = notification.notificationType === "REFUND";
+    eventAt = notification.signedDate;
+    if (!Number.isSafeInteger(eventAt) || eventAt <= 0) return res.sendStatus(400);
+  } catch {
+    return res.sendStatus(400);
+  }
+  const { error } = await db.rpc("apply_game_credit_purchase", {
+    ...details, is_refund: isRefund, event_at: eventAt,
+  });
+  res.sendStatus(error ? 503 : 204);
+});
 app.use(async (req, res, next) => {
   try {
     const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
@@ -56,11 +87,53 @@ app.get("/me", async (req, res) => {
         reason: "Generation interrupted. Your credit was returned.",
       })
     );
-  res.json(
-    stale.length
-      ? check(await db.rpc("ensure_game_account", { uid: req.user.id }))
-      : account
-  );
+  const current = stale.length
+    ? check(await db.rpc("ensure_game_account", { uid: req.user.id }))
+    : account;
+  res.json({
+    ...current, ai_provider: "openai", store_enabled: !!store,
+    min_paid_credits: MIN_PAID_CREDITS, paid_credit_limit: PAID_CREDIT_LIMIT,
+  });
+});
+app.post("/credits/redeem", async (req, res) => {
+  if (!store) return res.sendStatus(404);
+  let details;
+  try {
+    const transaction = await store.verifyAndDecodeTransaction(req.body.transaction);
+    details = purchaseDetails(transaction);
+    if (transaction.revocationDate || details.uid !== req.user.id)
+      return res.status(409).json({ error: "This purchase cannot be applied to this account." });
+  } catch {
+    return res.status(400).json({ error: "Apple could not verify this purchase. Try syncing again." });
+  }
+  const grant = details.store_environment === "Sandbox"
+    ? "apply_sandbox_game_credit_purchase" : "apply_game_credit_purchase";
+  const { error } = await db.rpc(grant, { ...details, is_refund: false });
+  if (error?.code === "P0001") return res.status(409).json({ error: error.message });
+  if (error) throw error;
+  res.json({ ok: true });
+});
+app.get("/credits/activity", async (req, res) => {
+  const uid = req.user.id;
+  const [purchases, jobs] = await Promise.all([
+    db.from("game_credit_purchases").select("credits,refunded,created_at")
+      .eq("user_id", uid).order("created_at", { ascending: false }).limit(12),
+    db.from("game_jobs").select("spent_paid_credits,created_at")
+      .eq("user_id", uid).gt("spent_paid_credits", 0)
+      .order("created_at", { ascending: false }).limit(12),
+  ]);
+  const entries = [
+    ...check(purchases).map((row) => ({
+      kind: row.refunded ? "refund" : "purchase",
+      label: row.refunded ? "Pack refunded" : "Credit pack",
+      credits: row.refunded ? -row.credits : row.credits, date: row.created_at,
+    })),
+    ...check(jobs).map((row) => ({
+      kind: "usage", label: "Game generation", credits: -row.spent_paid_credits,
+      date: row.created_at,
+    })),
+  ].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
+  res.json(entries.map((row, index) => ({ ...row, id: row.date + ":" + index })));
 });
 app.get("/games", async (req, res) =>
   res.json(
@@ -114,29 +187,55 @@ async function run(job) {
             .single()
         )
       : null;
+    if (job.generation_provider === "anthropic") {
+      if (!legacyKey) throw new Error("Legacy generation disabled");
+      const game = await generateLegacyGame(job.prompt, old?.html, {
+        key: legacyKey,
+        model: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6",
+      });
+      check(await db.rpc("complete_game_job", {
+        jid: job.id, game_title: game.title, game_html: game.html,
+      }));
+      return;
+    }
     const game = await generateGame(job.prompt, old?.html, {
-      key: ANTHROPIC_API_KEY,
-      model: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6",
+      key: OPENAI_API_KEY,
+      paidLimit: job.reserved_paid_credits,
     });
     check(
-      await db.rpc("complete_game_job", {
+      await db.rpc("complete_metered_game_job", {
         jid: job.id,
         game_title: game.title,
         game_html: game.html,
+        provider_cost: game.providerCostNanoUsd,
       })
     );
   } catch (e) {
     console.error("Generation failed", job.id, e.message);
     await db.rpc("fail_game_job", {
       jid: job.id,
-      reason: "Couldn’t finish this game. Your credit was returned.",
+      reason: e.message?.startsWith("CONTENT_REFUSED")
+        ? "This request can’t be created. Try a different idea. Any reserved credits were returned."
+        : e.message === "GAME_TOO_LARGE"
+        ? "This game is too large to revise. Any reserved credits were returned."
+        : e.message === "CREDIT_LIMIT_TOO_LOW"
+        ? "This build needs a higher credit limit. Your credits were returned."
+        : "Couldn’t finish this game. Any reserved credits were returned.",
     });
   } finally {
     running.delete(job.id);
   }
 }
-app.post("/generateGame", async (req, res) => {
-  const { requestId, gameId = null, prompt } = req.body;
+app.post("/generateGame", (req, res) =>
+  legacyKey ? startGeneration(req, res, "anthropic")
+    : res.status(428).json({ error: "Update Poop Games and allow OpenAI to create games." })
+);
+app.post("/generateOpenAIGame", (req, res) => startGeneration(req, res, "openai"));
+
+async function startGeneration(req, res, provider) {
+  const { requestId, gameId = null, prompt, aiProvider, paidCreditLimit } = req.body;
+  if (provider === "openai" && aiProvider !== "openai")
+    return res.status(428).json({ error: "Update Poop Games and allow OpenAI to create games." });
   if (
     !uuid(requestId) ||
     (gameId !== null && !uuid(gameId)) ||
@@ -155,19 +254,26 @@ app.post("/generateGame", async (req, res) => {
     .maybeSingle();
   if (lookupError) throw lookupError;
   if (existing) {
+    if (existing.generation_provider !== provider)
+      return res.status(409).json({ error: "Start a new request for this AI provider." });
     if (existing.status === "pending") void run(existing);
     return res.status(202).json(existing);
   }
-  const { data: job, error } = await db.rpc("reserve_game_job", {
-    uid: req.user.id,
-    jid: requestId,
-    gid: gameId,
-    instruction: prompt,
-  });
+  const reservation = { uid: req.user.id, jid: requestId, gid: gameId, instruction: prompt };
+  const { data: job, error } = provider === "anthropic"
+    ? await db.rpc("reserve_game_job", reservation)
+    : await db.rpc("reserve_metered_game_job", {
+      ...reservation,
+      paid_limit: Number.isInteger(paidCreditLimit) &&
+        paidCreditLimit >= MIN_PAID_CREDITS && paidCreditLimit <= PAID_CREDIT_LIMIT
+        ? paidCreditLimit : 0,
+    });
   if (error) return res.status(409).json({ error: error.message });
+  if (job.generation_provider !== provider)
+    return res.status(409).json({ error: "Start a new request for this AI provider." });
   if (job.status === "pending") void run(job);
   res.status(202).json(job);
-});
+}
 app.get("/jobs", async (req, res) =>
   res.json(
     check(

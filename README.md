@@ -57,9 +57,10 @@ Games and drafts live in a dedicated Supabase project and are cached per account
 - API: https://game-api-production-1f28.up.railway.app
 - Supabase project: https://supabase.com/dashboard/project/buyypwfajcaowhcggmxs
 - Server: `server/`; schema and atomic credit/job functions: `supabase/migrations/`.
-- `POST /generateGame`: authenticated `{requestId, prompt, gameId?}`; returns a persisted job. Poll `GET /jobs/:id`. Reusing a request ID does not charge again.
+- `POST /generateOpenAIGame`: authenticated `{requestId, prompt, gameId?, aiProvider: "openai", paidCreditLimit?}`. Poll `GET /jobs/:id`. The request ID prevents duplicate charges. The earlier app can use `POST /generateGame` during rollout with `KEEP_LEGACY_GENERATION=true`.
 - `GET /me`, `GET /games`, `PATCH /games/:id` (`{saved:true}`), `GET /jobs`, `DELETE /account`.
-- Required server secrets: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `ANTHROPIC_API_KEY`. `APPLE_ONLY=true`; model defaults to `claude-sonnet-4-6`.
+- Required server secrets: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and a dedicated `OPENAI_API_KEY`. Game generation uses GPT-6.2 Sol on Standard with medium reasoning. The legacy route uses its own Anthropic key during rollout.
+- Existing free builds and verified unlimited access carry over. Paid builds reserve an approved maximum, settle at two credits per cent of model usage, and release the remainder. Failed jobs refund the reservation.
 - Deploy: `railway up server --path-as-root --service game-api`. Jobs are claimed atomically across replicas; pending jobs survive in the database, and requests interrupted by a restart are refunded after ten minutes on the next account refresh. Generation has an eight-minute provider timeout.
 - Public app connection settings are in `src/studio/config.ts`; `EXPO_PUBLIC_*` environment overrides are optional. No server secrets ship in the app.
 - `npm run typecheck`, `npm test`, and `npm --prefix server test` run validation.
@@ -68,3 +69,16 @@ Games and drafts live in a dedicated Supabase project and are cached per account
 - `node server/integration-check.mjs` exercises real auth rejection, credit accounting, and RLS using disposable admin-created test accounts. Set the four connection variables described in that script; `RUN_LIVE_GENERATION=1` also exercises paid Anthropic generation, saving, isolation, and revision. It does not substitute for a real Apple sign-in test.
 
 Apple native sign-in is configured in Supabase for `com.forreallabs.dailycrossword` and in Expo via `usesAppleSignIn`. Sign in with Apple is enabled on the Apple Developer App ID. The distribution provisioning profile must be regenerated with this entitlement before a device release. A real-device Apple authorization remains a manual acceptance check. The feature is not submitted to the App Store by this change; update App Privacy disclosures before submission.
+
+
+### Credit packs
+
+The U.S. StoreKit consumables are `com.forreallabs.dailycrossword.credits.small`
+($2.99 for 200 credits) and `com.forreallabs.dailycrossword.credits.large`
+($9.99 for 1,000 credits). The Apple receipt is account-bound. The backend
+grants the pack once and applies App Store refunds idempotently. Set the
+Apple production and review sandbox notification URLs to `/apple/notifications`.
+Enable `APP_STORE_PURCHASES=true` after configuring the products. Set
+`APP_STORE_REVIEW_SANDBOX=true` during review and remove it after public release.
+Keep the legacy generation route active only while the previous app version
+is in use during the review rollout.

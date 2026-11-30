@@ -96,7 +96,8 @@ try {
     process.exitCode = 0;
   } else {
     const requestId = crypto.randomUUID();
-    const created = await call(user, "/generateGame", {
+    const created = await call(user, "/generateOpenAIGame", {
+      aiProvider: "openai",
       requestId,
       prompt:
         "Build a very small playable 3D Three.js game: tap a rotating colorful cube to score points. Use Three.js pinned HTTPS module import. Include a score and reset. Keep all code under 100 lines.",
@@ -130,7 +131,8 @@ try {
       "PASS live Three.js generation, save, credits, and cross-account isolation"
     );
     const revisionId = crypto.randomUUID();
-    await call(user, "/generateGame", {
+    await call(user, "/generateOpenAIGame", {
+      aiProvider: "openai",
       requestId: revisionId,
       gameId: game.id,
       prompt:
