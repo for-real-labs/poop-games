@@ -16,6 +16,7 @@ import { Studio } from "../studio/useStudio";
 import { configured } from "../studio/client";
 import { Button } from "./Button";
 import { GamePlayer } from "./GamePlayer";
+import { GameCredits } from "./GameCredits";
 import { colors, fonts } from "../theme";
 export function GameStudio({
   studio,
@@ -53,6 +54,7 @@ export function GameStudio({
   if (playing && game)
     return (
       <View style={{ flex: 1 }}>
+        <GameCredits studio={studio} />
         <Button label="Edit game" quiet onPress={() => setPlaying(false)} />
         <GamePlayer html={game.html} />
       </View>
@@ -67,13 +69,14 @@ export function GameStudio({
         contentContainerStyle={s.page}
       >
         <Text style={s.title}>{game?.title || "Create a game"}</Text>
+        <GameCredits studio={studio} />
         <Text style={s.subtitle}>Your idea. Your rules. 2D or 3D.</Text>
         {!configured ? (
           <Text style={s.note}>Game creation isn’t configured yet.</Text>
         ) : !studio.session ? (
           <>
             <Text style={s.note}>
-              Sign in to create and save games. Start with 10 free credits.
+              Sign in to create and save games. Start with 10 free builds.
             </Text>
             {appleAvailable ? (
               <Apple.AppleAuthenticationButton
@@ -91,12 +94,6 @@ export function GameStudio({
           </>
         ) : (
           <>
-            <Text style={s.note}>
-              {studio.account?.unlimited
-                ? "Unlimited credits"
-                : `${studio.account?.credits ?? "…"} credits`}{" "}
-              · 1 credit per creation or revision
-            </Text>
             <TextInput
               accessibilityLabel={
                 game ? "Describe your changes" : "Describe your game"

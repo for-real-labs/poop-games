@@ -10,6 +10,8 @@ values ('00000000-0000-4000-8000-000000000001', 'existing@example.com', now());
 select public.ensure_game_account('00000000-0000-4000-8000-000000000001');
 update public.game_accounts set unlimited = true where user_id = '00000000-0000-4000-8000-000000000001';
 \ir ../../supabase/migrations/202610310004_unlimited_game_access.sql
+\ir ../../supabase/migrations/202611300001_metered_game_credits.sql
+\ir ../../supabase/migrations/202611300002_game_store_purchases.sql
 
 begin;
 do $$
@@ -91,6 +93,43 @@ begin
  assert (public.ensure_game_account(unverified_id)).unlimited, 'Verified email did not gain its allowance';
  update auth.users set email = 'different@example.com' where id = unverified_id;
  assert not (public.ensure_game_account(unverified_id)).unlimited, 'Allowance survived an email change';
+end $$;
+
+-- Verify model routing, idempotent reservation and settlement, and failed-job refunds.
+do $$
+declare
+ user_id_test uuid := gen_random_uuid();
+ old_job uuid := gen_random_uuid();
+ paid_job uuid := gen_random_uuid();
+ failed_job uuid := gen_random_uuid();
+begin
+ insert into auth.users(id,email,email_confirmed_at)
+   values(user_id_test,'metered@example.com',now());
+ assert (public.reserve_game_job(user_id_test,old_job,null,'legacy')).generation_provider='anthropic';
+ assert (public.reserve_metered_game_job(user_id_test,old_job,null,'retry',0)).generation_provider='anthropic';
+ perform public.fail_game_job(old_job,'cancel');
+ update public.game_accounts set credits=0 where user_id=user_id_test;
+ perform public.apply_game_credit_purchase('Production','101',user_id_test,'small',200,false);
+ perform public.apply_game_credit_purchase('Production','101',user_id_test,'small',200,false);
+ assert (public.ensure_game_account(user_id_test)).paid_credits=200;
+ assert (public.reserve_metered_game_job(user_id_test,paid_job,null,'new game',130)).generation_provider='openai';
+ perform public.reserve_metered_game_job(user_id_test,paid_job,null,'retry',130);
+ assert (public.ensure_game_account(user_id_test)).paid_credits=70;
+ perform public.complete_metered_game_job(paid_job,'Game','<html></html>',31000000);
+ perform public.complete_metered_game_job(paid_job,'Retry','<html></html>',31000000);
+ assert (public.ensure_game_account(user_id_test)).paid_credits=193;
+ perform public.reserve_metered_game_job(user_id_test,failed_job,null,'fail',130);
+ perform public.fail_game_job(failed_job,'failed');
+ perform public.fail_game_job(failed_job,'retry');
+ assert (public.ensure_game_account(user_id_test)).paid_credits=193;
+ perform public.apply_game_credit_purchase('Production','101',user_id_test,'small',200,true,1000);
+ assert (public.ensure_game_account(user_id_test)).paid_credits=-7;
+ perform public.apply_game_credit_purchase('Production','101',user_id_test,'small',200,false,2000);
+ assert (public.ensure_game_account(user_id_test)).paid_credits=193;
+ perform public.apply_sandbox_game_credit_purchase('Sandbox','102',user_id_test,'small',200,false);
+ assert (public.ensure_game_account(user_id_test)).paid_credits=393;
+ assert not has_function_privilege('authenticated',
+   'public.complete_metered_game_job(uuid,text,text,bigint)','EXECUTE');
 end $$;
 
 -- Assert the actual PostgreSQL grants and RLS boundary, not a client-side mock.

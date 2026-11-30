@@ -33,6 +33,12 @@ export const auth = configured
       },
     })
   : null;
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 export async function api<T>(
   path: string,
   body?: unknown,
@@ -53,9 +59,9 @@ export async function api<T>(
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(30000),
   });
-  const result = await response.json();
-  if (!response.ok)
-    throw new Error(result.error || "Couldn’t connect. Try again.");
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result)
+    throw new ApiError(result?.error || "Couldn’t connect. Try again.", response.status);
   return result as T;
 }
 export type CreatedGame = {
@@ -72,4 +78,12 @@ export type Job = {
   status: "pending" | "complete" | "failed";
   error: string | null;
 };
-export type Account = { credits: number; unlimited: boolean };
+export type Account = {
+  credits: number;
+  unlimited: boolean;
+  paid_credits?: number;
+  paid_credit_limit?: number;
+  min_paid_credits?: number;
+  ai_provider?: "openai";
+  store_enabled?: boolean;
+};
