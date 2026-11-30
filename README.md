@@ -82,3 +82,8 @@ Enable `APP_STORE_PURCHASES=true` after configuring the products. Set
 `APP_STORE_REVIEW_SANDBOX=true` during review and remove it after public release.
 Keep the legacy generation route active only while the previous app version
 is in use during the review rollout.
+
+Apple provides the payment receipt. To also send the app's credit confirmation,
+set `CREDIT_EMAIL_API_KEY` to a Resend sending-only key and
+`CREDIT_EMAIL_FROM` to a verified sender registered with Apple Private Email
+Relay. Confirmations are transactional and go only to the verified account email.

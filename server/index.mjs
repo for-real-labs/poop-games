@@ -3,6 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { generateGame, allowedUser, PAID_CREDIT_LIMIT, MIN_PAID_CREDITS } from "./generator.mjs";
 import { generateLegacyGame } from "./legacy-generator.mjs";
 import { createReviewStoreVerifier, purchaseDetails } from "./store.mjs";
+import { startCreditConfirmationWorker } from "./credit-email.mjs";
 const { SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, OPENAI_API_KEY } =
   process.env;
 const legacyKey = process.env.KEEP_LEGACY_GENERATION === "true" ? process.env.ANTHROPIC_API_KEY : null;
@@ -311,3 +312,8 @@ app.use((err, req, res, _next) => {
     .json({ error: "Couldn’t complete the request. Please try again." });
 });
 app.listen(process.env.PORT || 3000, "0.0.0.0");
+
+if (store) startCreditConfirmationWorker(db, {
+  appName: "Poop on Your Phone", table: "game_credit_purchases",
+  key: process.env.CREDIT_EMAIL_API_KEY, sender: process.env.CREDIT_EMAIL_FROM,
+});
